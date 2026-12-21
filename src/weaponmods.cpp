@@ -9,6 +9,7 @@
 // phone case on. Each step is logged ("wmods:"); `lab wtree` lists the parts of the gun in your hands, `lab wpart PART
 // [SLOT]` fits one, so one attachment is tested before anything else is built on it.
 #include "kerosene.h"
+#include "preview_details.h"
 
 #include <array>
 #include <cstring>
@@ -1149,6 +1150,19 @@ void buildRegion(ui::Menu& m) {
     }
 }
 }  // namespace
+
+void pictureRatings(uint32_t hash, preview_details::Details& details) {
+    const int index = gunIndex(hash);
+    if (index < 0) return;
+    const auto& info = kWmInfo[index];
+    auto add = [&](const char* label, int value) {
+        if (value) details.ratings.push_back(i18n::tr(label) + " " + std::to_string(value));
+    };
+    add("Accuracy", info.accuracy);
+    add("Damage", info.damage);
+    add("Handling", info.handling);
+    add("Range", info.range);
+}
 
 bool customizable(uint32_t w) { return findGun(w) != nullptr; }
 

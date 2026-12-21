@@ -34,6 +34,7 @@
 // Translations (0.10.0): weapon and category names in the selected language, by xuanwoa (github.com/xuanwoa, pull
 // request #15).
 #include "kerosene.h"
+#include "preview_details.h"
 
 #include "weapons_catalog.inc"
 
@@ -1139,6 +1140,22 @@ void variantRow(ui::Menu& m, const CatVariant& v) {
     m.action(nm, d, [vp] { variantJob(vp); }).val([kind] { return kind; }).thing("weapon_variant", util::fmt("%08X", v.mod));
 }
 }  // namespace
+
+void describePicture(uint32_t hash, bool variant, preview_details::Details& details) {
+    // Never present a stock weapon's shop bars or description as those of a unique variant.
+    if (variant) {
+        const auto* v = findVariant(hash);
+        if (v && *v->desc) details.description = i18n::nameHash("weapon_desc", hash, v->desc);
+        return;
+    }
+    for (const auto& w : kCatalog) {
+        if (w.hash != hash) continue;
+        details.facts = facts(w);
+        if (*w.desc) details.description = i18n::nameHash("weapon_desc", hash, w.desc);
+        wmods::pictureRatings(hash, details);
+        return;
+    }
+}
 
 uint32_t variantPictureBase(uint32_t id) {
     const auto* row = findVariant(id);

@@ -17,6 +17,7 @@
 // marked found, once (never counted up twice). Missing Only hides what you have and what the registry has as found.
 // UI fiber (menu callbacks, the counts: natives without waits); gives on the worker fiber.
 #include "kerosene.h"
+#include "preview_details.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -406,6 +407,11 @@ void buildMain(ui::Menu& m) {
 
 std::function<bool(uint32_t, int, std::string*)> simGive;
 const int& testAmount() { return g_amount; }
+
+void describePicture(uint32_t hash, preview_details::Details& details) {
+    const auto* item = findItem(hash);
+    if (item && *item->desc) details.description = i18n::nameHash("item_desc", hash, item->desc);
+}
 
 int buildMenu() {
     // Favorites (0.13.0): = on an item anywhere puts it on Favorites > Items, given from there as from its category.

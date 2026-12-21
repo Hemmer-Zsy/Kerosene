@@ -8,6 +8,7 @@
 // pull request #15).
 #include "kerosene.h"
 #include "drivetrain.h"
+#include "variant_art.h"
 
 #include <map>
 
@@ -1034,6 +1035,29 @@ int buildSpawner() {
             }
         }
         if (!total) m.info("No presets", "The game files list no presets for this vehicle: it has only the plain version.");
+
+        // Reference art belongs to a model, not necessarily to one of its spawn presets.
+        // This last, view-only row does not alter any existing action, favorite or preset order.
+        if (ui::settings.pictures) {
+            const auto& art = picture_keys::vehicleArt;
+            const auto first = std::lower_bound(std::begin(art), std::end(art), key,
+                [](const auto& b, uint64_t model) { return b.row < model; });
+            const auto last = std::find_if(first, std::end(art), [key](const auto& b) { return b.row != key; });
+            const int count = int(last - first);
+            if (count) {
+                static int index = 0;
+                static uint64_t previous = 0;
+                if (previous != key) index = 0;
+                previous = key;
+                std::vector<std::string> options;
+                for (int i = 1; i <= count; ++i) options.push_back(util::fmt("%d / %d", i, count));
+                m.list("Variant pictures", &index, std::move(options),
+                       "Browse the game's pictures for this model. These are references only, not spawn presets.")
+                    .picture([first, count, title] {
+                        return ui::PictureRef{"vehicle_art", first[std::clamp(index, 0, count - 1)].texture, title};
+                    });
+            }
+        }
     };
 
     ui::get(id).rebuild = [](ui::Menu& m) {

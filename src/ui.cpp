@@ -12,6 +12,7 @@
 // page (Search All), and kept from everything else while open (the game window's key messages too); rows named by where
 // they are (RowRef, each page's chain of links) for Favorites and Search All; / and = as the menu's keys.
 #include "kerosene.h"
+#include "preview_details.h"
 #include "toast_layout.h"
 #include <atomic>
 #include <cctype>
@@ -5447,6 +5448,56 @@ void textWithCaret(const std::string& v, size_t caret, bool all, bool caretOn, f
 
 }  // namespace
 
+// The catalog and its language change independently of the texture cache.
+static const preview_details::Details& pictureDetails(const Thing& row) {
+    static std::string language, kind, id;
+    static preview_details::Details data;
+    if (language != i18n::language() || kind != row.kind || id != row.id) {
+        data = {};
+        language = i18n::language();
+        kind = row.kind;
+        id = row.id;
+        if (id.size() == 8 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+            const auto hash = uint32_t(strtoul(id.c_str(), nullptr, 16));
+            if (kind == "item") items::describePicture(hash, data);
+            if (kind == "weapon" || kind == "weapon_variant") weapons::describePicture(hash, kind == "weapon_variant", data);
+        }
+    }
+    return data;
+}
+
+static void drawDetails(const preview_details::Details& info, const std::string& heading,
+                        float x, float y, float width, float maxHeight) {
+    const float pad = PX(14), inner = width - 2.f * pad;
+    if (maxHeight < 0.06f || inner <= 0.f) return;
+    const float textSize = th::TextSmall, lineH = textSize * 1.5f;
+    const int room = int((maxHeight - PY(20)) / lineH);
+    if (room < 1) return;
+    const int barRows = room >= 4 ? int((info.ratings.size() + 1) / 2) : 0;
+    std::vector<std::pair<std::string, uint32_t>> lines;
+    auto append = [&](const std::string& s, uint32_t color, int limit) {
+        const int n = std::min(limit, room - barRows - int(lines.size()));
+        if (s.empty() || n < 1) return;
+        for (const auto& line : wrap(s, inner, textSize, size_t(n))) lines.emplace_back(line, color);
+    };
+    append(heading, th::TextSel, 2);
+    append(info.facts, th::TextDim, 2);
+    append(info.description, th::Text, 12);
+    if (lines.empty() && !barRows) return;
+    const float h = lineH * float(lines.size() + barRows) + PY(20);
+    vgrad(x, y, width, h, th::TitleBar, th::Panel);
+    hgrad(x, y, width, PY(2), accent(), accent2());
+    y += PY(10) + lineH * 0.5f;
+    for (const auto& line : lines) {
+        text(line.first, x + pad, y, textSize, line.second, 0);
+        y += lineH;
+    }
+    for (size_t i = 0; barRows && i < info.ratings.size(); ++i) {
+        text(fit(info.ratings[i], inner * 0.48f, textSize), x + pad + float(i % 2) * inner * 0.51f,
+             y + float(i / 2) * lineH, textSize, th::TextSel, 0);
+    }
+}
+
 // The picture card (0.13.0; from kipavy's side card, pull request #221): the picture is the card. Level with the
 // menu's title bar, to its right (left when the menu sits at the screen's right edge): the picture edge to edge, the
 // accent line across its top and bottom, small tags in its top left corner (the first in the accent colour), and the
@@ -5455,7 +5506,10 @@ void textWithCaret(const std::string& v, size_t caret, bool all, bool caretOn, f
 void drawPictureCard(const Thing* thing, const std::string& label, float x, float w, float titleTop) {
     auto fill = thing ? g_cardFill.find(thing->kind) : g_cardFill.end();
     Card c;
-    if (fill == g_cardFill.end() || !fill->second(thing->id, &c)) { g_cardShown = CardShown{}; return; }
+    if (!settings.pictures || fill == g_cardFill.end()) { g_cardShown = CardShown{}; return; }
+    const auto& info = pictureDetails(*thing);
+    const bool visible = fill->second(thing->id, &c);
+    if (!visible && (info.empty() || c.loading)) { g_cardShown = CardShown{}; return; }
     if (c.title.empty()) c.title = label;
     // Do not restart the fade on every step of an RGB slider. Texture
     // slots can be reused, so never replay a stale ID while reloading.
@@ -5476,6 +5530,20 @@ void drawPictureCard(const Thing* thing, const std::string& label, float x, floa
     const float ch = cw / std::clamp(c.aspect, 0.5f, 4.f) * (g_winW / g_winH);
     const float top = SnapY(titleTop + PY(6.f * (1.f - ease)));
     const float padX = PX(14), padY = PY(12);
+    const float available = 0.985f - top;
+    // Portrait collectibles need their full front visible. Keep the caption outside the artwork.
+    if (!visible || (c.aspect < 0.9f && c.tex >= 0)) {
+        float below = top;
+        if (visible) {
+            const float h = std::min(ch, available * (info.empty() ? 0.85f : 0.60f));
+            const float width = h * c.aspect * (g_winH / g_winW);
+            if (h > 0.f) drawImage(c.tex, cx + (cw - width) * 0.5f, top, width, h, g_alpha);
+            below += h + PY(5);
+        }
+        drawDetails(info, c.title, cx, below, cw, 0.985f - below);
+        g_alpha = menuAlpha;
+        return;
+    }
     // glow (the theme's), then the picture or what stands in for it
     drawShadow(frame, cx, top, cw, ch);
     // A rounded menu (menu_radius, corner_radius): everything on the card is cut to the same corners.
@@ -5578,6 +5646,10 @@ void drawPictureCard(const Thing* thing, const std::string& label, float x, floa
     }
     if (masked) g_sh.maskOff();
     drawFrameBorder(frame, cx, top, cw, top + ch, ch);
+    if (!info.empty() && !c.loading) {
+        const float below = top + ch + PY(5);
+        drawDetails(info, {}, cx, below, cw, 0.985f - below);
+    }
     g_alpha = menuAlpha;
 }
 
@@ -6129,7 +6201,8 @@ void drawMenu() {
             const auto ref = cur->preview ? cur->preview() : m.pagePicture;
             if (!ref.kind) g_cardShown = CardShown{};
             else {
-                const bool model = !std::strcmp(ref.kind, "ped") || !std::strcmp(ref.kind, "spooner");
+                const bool model = !std::strcmp(ref.kind, "ped") || !std::strcmp(ref.kind, "spooner") ||
+                                   !std::strcmp(ref.kind, "vehicle_art");
                 const Thing target{ref.kind, util::fmt(model ? "%016llX" : "%08llX", (unsigned long long)ref.key)};
                 drawPictureCard(&target, ref.title.empty() ? cur->label : ref.title, x, w, menuTop + th::BannerH);
             }

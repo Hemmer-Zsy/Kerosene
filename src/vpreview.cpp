@@ -4,7 +4,7 @@
 // Where they come from: the game's own studio pictures of its vehicles (the Progress menu's Vehicles page), kept in its
 // texture store data\ttdb\ui\ttdb_ui.ttpf as GRID_SML_L_VEH_<MODEL>. Kerosene ships no picture and writes none: it
 // reads the one picture asked for from that file (one read of ~100 KB), decodes it in memory (ttpf.cpp: zlib or
-// BCPack, then BC7) on a thread of its own, and hands the pixels to ViceHook's overlay (pixtex.cpp: from memory where
+// BCPack, then BC1 or BC7) on a thread of its own, and hands the pixels to ViceHook's overlay (pixtex.cpp: from memory where
 // ViceHook has createTextureFromPixels, else through a PNG file it loads, 0.13.5). Nothing runs on the game's threads,
 // so scrolling stays smooth; a picture shows a few milliseconds after its row is selected and stays cached (the last
 // 24). Without the store (another build, a moved file), the card says so and nothing else changes.
@@ -13,7 +13,7 @@
 // and afkarxyz's #151 (picture packs); the store's format is from bcpack-rs (Ahmet Dedeler) and the research notes in
 // research/vehicles/PICTURES.md.
 #include "kerosene.h"
-#include "picture_keys.h"
+#include "variant_art.h"
 #include "extra_picture_keys.h"
 #include "preview_store.h"
 #include <initializer_list>
@@ -323,6 +323,7 @@ void worker() {
         }
         Slot& s = g_slots[best];
         if (s.texture) g_entries[s.texture] = Entry{};
+        s.texture = 0;  // A failed upload must not later evict the previous key from a different slot.
         bool shown = false;
         if (s.tex < 0) {
             s.tex = pixtex::create(pic.bgra.data(), pic.width, pic.height);
@@ -382,7 +383,7 @@ bool start() {
 
 // Missing art is normal. Only a store or overlay problem warrants a
 // diagnostic card. Individual decode failures are already logged by the worker.
-bool picture(uint64_t key, ui::Card* c, bool icon, bool vehicle = false) {
+bool picture(uint64_t key, ui::Card* c, bool icon, bool vehicle = false, bool* pending = nullptr) {
     if (!key || !ui::settings.pictures) return false;
     if (!start()) {
         if (!vehicle) return false;
@@ -395,6 +396,13 @@ bool picture(uint64_t key, ui::Card* c, bool icon, bool vehicle = false) {
     if (e.state == State::None && !g_storeOpen && util::now() - g_lookedAt.load() > kLookAgain) e = Entry{};
     switch (e.state) {
     case State::Ready:
+        if (e.slot < 0 || e.slot >= int(kSlots) || g_slots[size_t(e.slot)].texture != key ||
+            g_slots[size_t(e.slot)].tex < 0) {
+            e = Entry{};
+            if (pending) *pending = c->loading = true;
+            return false;
+        }
+        if (pending) c->aspect = g_slots[size_t(e.slot)].aspect;
         c->tex = g_slots[size_t(e.slot)].tex;
         if (icon) c->iconAspect = g_slots[size_t(e.slot)].aspect;
         g_slots[size_t(e.slot)].used = g_useClock++;
@@ -418,6 +426,10 @@ bool picture(uint64_t key, ui::Card* c, bool icon, bool vehicle = false) {
         [[fallthrough]];
     case State::Queued:
         ensureThread();  // (it ended while this waited: idle, never in practice)
+        if (pending) {
+            *pending = c->loading = true;  // Wait for the exact image before showing the card.
+            return false;
+        }
         // Avoid even a one-frame placeholder on a missing model. has()
         // only consults the in-memory index after the worker opens it.
         if (!g_storeOpen || !ttpf::has(key)) return false;
@@ -441,6 +453,16 @@ bool fill(const std::string& id, ui::Card* c) {
     return true;
 }
 
+bool validItemId(const std::string& id) {
+    return id.size() == 8 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+}
+
+template<size_t N>
+bool artwork(const picture_keys::Binding (&rows)[N], const std::string& id, ui::Card* c, bool* pending) {
+    const auto key = picture_keys::lookup(rows, strtoul(id.c_str(), nullptr, 16));
+    return key && picture(key, c, false, false, pending);
+}
+
 // Thing IDs are fixed-width hex strings produced by the model and item lists.
 // Fail closed on malformed references, including IDs from old favorites.
 template<size_t N>
@@ -459,7 +481,8 @@ void init() {
     ui::cardFor("vehicle", fill);
     ui::cardFor("base_vehicle", [](const std::string& id, ui::Card* c) {
         if (!fill(id, c)) return false;
-        c->tags.front() = i18n::tr("Base model");
+        if (c->tags.empty()) c->tags.push_back(i18n::tr("Base model"));
+        else c->tags.front() = i18n::tr("Base model");
         return true;
     });
     ui::cardFor("base_icon", [](const std::string& id, ui::Card* c) {
@@ -486,18 +509,33 @@ void init() {
         return true;
     });
     ui::cardFor("ped", mapped(picture_keys::animals, 16, false));
-    ui::cardFor("weapon", mapped(picture_keys::weapons, 8, true));
-    // A unique variant has its own favorite ID, but only the base item has
-    // a catalog icon. Label the shared art and leave the row identity alone.
+    ui::cardFor("vehicle_art", [](const std::string& id, ui::Card* c) {
+        if (id.size() != 16 || id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        bool pending = false;
+        return picture(strtoull(id.c_str(), nullptr, 16), c, false, false, &pending);
+    });
+    ui::cardFor("weapon", [](const std::string& id, ui::Card* c) {
+        if (!validItemId(id)) return false;
+        bool pending = false;
+        if (artwork(picture_keys::weaponArt, id, c, &pending)) return true;
+        return !pending && mapped(picture_keys::weapons, 8, true)(id, c);
+    });
+    // Keep the variant identity. Only use the labelled base icon if the exact art is unavailable.
     ui::cardFor("weapon_variant", [](const std::string& id, ui::Card* c) {
-        if (!ui::settings.pictures || id.size() != 8 ||
-            id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        if (!validItemId(id)) return false;
+        bool pending = false;
+        if (artwork(picture_keys::variantArt, id, c, &pending)) return true;
+        if (pending) return false;
         const auto base = weapons::variantPictureBase(uint32_t(strtoul(id.c_str(), nullptr, 16)));
         if (!picture(picture_keys::lookup(picture_keys::weapons, base), c, true)) return false;
         c->tags.push_back(i18n::tr("Base icon"));
         return true;
     });
     ui::cardFor("item", [](const std::string& id, ui::Card* c) {
+        if (!validItemId(id)) return false;
+        bool pending = false;
+        if (artwork(picture_keys::collectibleArt, id, c, &pending)) return true;
+        if (pending) return false;
         if (mapped(picture_keys::items, 8, true)(id, c)) return true;
         if (!mapped(picture_keys::wildlife, 8, false)(id, c)) return false;
         c->tags.push_back(i18n::tr("Species"));
