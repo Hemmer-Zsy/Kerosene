@@ -12,6 +12,7 @@
 // page (Search All), and kept from everything else while open (the game window's key messages too); rows named by where
 // they are (RowRef, each page's chain of links) for Favorites and Search All; / and = as the menu's keys.
 #include "kerosene.h"
+#include <array>
 #include "tap_rescue.h"
 #if defined(_WIN32) && defined(_MSC_VER)
 #include <xinput.h>  // 0.14.2 (#335): the pad tap thread's XINPUT_STATE (no import: looked up by ordinal)
@@ -5642,6 +5643,8 @@ void textWithCaret(const std::string& v, size_t caret, bool all, bool caretOn, f
 // A new picture rises into place and fades in; while one decodes, a shimmer runs across the card.
 // The card itself at (cx, top), cw by ch, `ease` how far its fade-in has come (0.14.2: shared with the ScooterBros
 // phone card, Daniel210191's #257). The caller sets g_alpha.
+#include "catalog_panel.inc"
+
 void drawCardFace(const Card& c, float cx, float top, float cw, float ch, float ease) {
     const uint32_t acc = accent(), acc2 = accent2();
     const Style& frame = S(PMenu);  // the card wears the menu's frame: its glow, border and corners
@@ -5768,7 +5771,20 @@ void drawPictureCard(const Thing* thing, const std::string& label, float x, floa
     g_alpha = menuAlpha * (0.25f + 0.75f * ease);
     const Style& frame = S(PMenu);
     const float frameBorder = frame.rawBorder ? frame.borderWidth : frame.borderWidth > 0.f ? std::max(1.f, std::round(px1080(frame.borderWidth))) : 0.f;
-    const float cw = w * 1.04f, gap = PX(14.f + frameBorder);
+    const float gap = PX(14.f + frameBorder);
+    if (c.detail.kind!=cards::Data::None) {
+        const bool card=c.detail.kind==cards::Data::Card;
+        const float top=SnapY(titleTop+PY(6.f*(1.f-ease)));
+        const float available=.985f-top;
+        float right=.995f-x-w-gap, left=x-gap-.005f;
+        float width=std::min({w*1.04f*(card?.697f:.80f),std::max(right,left),
+                              available*g_winH/g_winW*(card?310.f/765.f:356.f/580.f)});
+        if (width>PX(90))
+            catalogPanel(c,SnapX(right>=width?x+w+gap:x-gap-width),top,width,available);
+        g_alpha=menuAlpha;
+        return;
+    }
+    const float cw = w * 1.04f;
     float cx = x + w + gap;
     if (cx + cw > 0.995f) cx = x - gap - cw;
     cx = SnapX(cx);
@@ -6021,7 +6037,7 @@ void drawMenu() {
             drawImage(tt, SnapX(ix), SnapY(tcy - h * 0.5f), tw, h, g_alpha);
         } else {
             TextScope ts(sTitle);
-            const std::string title = cased(g_nav.size() == 1 ? i18n::tr("MAIN MENU") : i18n::heading(m.title), sTitle.textCase);
+            const std::string title = cased(g_nav.size() == 1 ? i18n::tr("MAIN MENU") : m.catalogTitle ? m.title : i18n::heading(m.title), sTitle.textCase);
             // Pricedown's letters are white pictures: a theme's own title_text colour, size or font draws the title as
             // text instead; title_font = pricedown asks for the letters.
             const bool pdFont = sTitle.font > 0 && size_t(sTitle.font) < g_fonts.size() && g_fonts[size_t(sTitle.font)].pricedown;
