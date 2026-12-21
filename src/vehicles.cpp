@@ -8,7 +8,7 @@
 // pull request #15).
 #include "kerosene.h"
 #include "drivetrain.h"
-#include "variant_art.h"
+#include "standout_catalog.inc"
 
 #include <map>
 
@@ -22,7 +22,10 @@ Vehicle g_last;
 std::vector<Vehicle> g_spawned;  // what this spawner made that may still exist, oldest first
 int g_catMenu = -1, g_searchMenu = -1, g_versionsMenu = -1;
 uint64_t g_versionsKey = 0;  // the model the Versions page lists
-int g_cat = 0;
+int g_cat = 0, g_theme = 0;
+int g_baseMenu, g_specialMenu, g_themeMenu, g_themeList;
+enum class Group { Standard, Special, Captured };
+Group g_group = Group::Standard;
 std::string g_lastName;
 double g_nextPrune = 0;
 
@@ -564,10 +567,12 @@ std::string variantName(const std::string& model, const vpresets::Setup& s, cons
 //  Off: up to the Spawn Limit (the oldest go first, never the one you're in), each in its own clear spot.
 // Puts the requested version on a new car: a captured car's exact preset (the one of its kit's presets that gives its
 // parts), or the next of a row's presets (Police Lowline: its six). Returns the label to show. Worker fiber.
-std::string applySetup(const Vehicle& v, uint64_t key, const std::string& text, const std::string& label) {
+#include "vehicle_stage.inc"
+std::string applySetup(const Vehicle& v, uint64_t key, const std::string& text, const std::string& label, bool& confirmed) {
     const vpresets::Setup s = vpresets::decode(text);
     if (s.empty() || !game::exists(v)) return label;
-    for (int i = 0; i < 3 && game::exists(v); ++i) WAIT(0);  // its parts are set up in its first frames
+    for (int i = 0; i < 3 && game::exists(v); ++i) WAIT(0);
+    if (!game::exists(v)) return label;
     const std::string stableName = s.name.empty() ? label : s.name;
     const std::string shown = s.name.empty() ? label : (label != s.name ? label : s.name);
     uint32_t preset = s.preset;
@@ -577,7 +582,13 @@ std::string applySetup(const Vehicle& v, uint64_t key, const std::string& text, 
         preset = s.presets[size_t(turn % int(s.presets.size()))];
         ++turn;
     }
-    if (preset && vpresets::applyKeepingBody(v, preset)) rememberPreset(v, preset);
+    uint32_t priorKit=0;
+    const auto priorParts=stagedParts(v,priorKit);
+    if (preset && vpresets::applyKeepingBody(v, preset) && readyPreset(v,key,preset,priorKit,priorParts)) {
+        confirmed=true;
+        rememberPreset(v, preset);
+    }
+    if (!game::exists(v)) return label;
     util::log("spawn \"%s\": preset 0x%08X, kit now 0x%08X, %zu parts", shown.c_str(), preset, vpresets::kitOf(v), vpresets::items(v).size());
     return shown;
 }
@@ -638,12 +649,15 @@ void spawnNow(uint64_t key, const std::string& label0, const std::string& setup,
         return;
     }
     Vehicle v;
-    bool ok = game::createVehicle(key, spot.pos, spot.heading, &v);
+    const bool stage = !setup.empty() && !vpresets::decode(setup).empty();
+    Vector3 origin=spot.pos;
+    if(stage)origin.z=spot.ground-25.f;
+    bool ok = game::createVehicle(key, origin, spot.heading, &v);
     if (!ok && !vspawn::lastTimedOut()) {  // 0.13.1: never again while the game is still making the first
         util::log("spawn \"%s\": first attempt failed, retrying once", label.c_str());
         WAIT(250);
         game::loadModel(key, 2000);
-        ok = game::createVehicle(key, spot.pos, spot.heading, &v);
+        ok = game::createVehicle(key, origin, spot.heading, &v);
     }
     game::releaseModel(key);
     if (!ok) {
@@ -651,8 +665,25 @@ void spawnNow(uint64_t key, const std::string& label0, const std::string& setup,
         util::notify("Couldn't spawn %s (ViceHook.log has the reason)", label.c_str());
         return;
     }
+    PresetStage staging{v,spot.pos};
+    if(stage){
+        if(!game::exists(v)){release();return;}
+        staging.begin();
+        bool confirmed=false;
+        label=applySetup(v,key,setup,label,confirmed);
+        if(!confirmed||!game::exists(v)){
+            release();
+            if(game::exists(v)){
+                Vehicle failed=v;
+                if(game::deleteEntity(failed))staging.active=false;
+                else g_spawned.push_back(v);
+            }
+            util::notify("Couldn't spawn %s (ViceHook.log has the reason)",label.c_str());
+            return;
+        }
+        staging.reveal();
+    }
     g_spawned.push_back(v);
-    if (!setup.empty()) label = applySetup(v, key, setup, label);
     // No trackers (0.9.2): many factory presets fit one, and so does every police preset. Taken off over the next
     // frames (vtrackers::tick); a plain spawn may be put on a tracker-free preset, a police / captured version keeps its own.
     if (vtrackers::enabled()) vtrackers::watch(v, !setup.empty(), label);
@@ -831,6 +862,85 @@ int visibleCount(const models::Category& c) {
     return n;
 }
 
+struct VehicleGroups {
+    std::map<std::string, std::vector<int>> base;       // ordinary: base-only list indices
+    std::map<std::string, std::vector<int>> special;    // versions: list indices by base model category
+    int baseTotal = 0, specialTotal = 0;
+};
+
+VehicleGroups vehicleGroups() {
+    VehicleGroups g;
+    auto& all = models::list(models::VEHICLES);
+    auto& cats = models::categories(models::VEHICLES);
+    std::map<uint64_t, std::string> baseCategory;
+    for (const models::Category& cat : cats) {
+        if (cat.name == "Captured") continue;  // user captures are not part of the 327 / 34
+        for (int i : cat.items) {
+            const models::Model& m = all[size_t(i)];
+            if (!shown(m) || !m.setup.empty()) continue;  // a special version, not an ordinary car
+            if (baseCategory.count(m.key)) continue;  // drop the runtime Boats duplicate of a base row
+            baseCategory[m.key] = cat.name;
+            g.base[cat.name].push_back(i);
+            ++g.baseTotal;
+        }
+    }
+    std::map<std::pair<uint64_t, std::string>, bool> seenVersion;
+    for (size_t i = 0; i < all.size(); ++i) {
+        const models::Model& m = all[size_t(i)];
+        if (!shown(m) || m.setup.empty() || m.category == "Captured") continue;
+        auto base = baseCategory.find(m.key);
+        if (base == baseCategory.end()) continue;
+        const std::pair<uint64_t, std::string> id(m.key, m.setup);
+        if (seenVersion.count(id)) continue;  // a runtime Boats copy of a version row
+        seenVersion[id] = true;
+        g.special[base->second].push_back(int(i));
+        ++g.specialTotal;
+    }
+    return g;
+}
+
+void classLinks(ui::Menu& m, Group mode) {
+    auto groups = vehicleGroups();
+    auto& index = mode == Group::Special ? groups.special : groups.base;
+    const auto& cats = models::categories(models::VEHICLES);
+    for (size_t i=0; i<cats.size(); ++i) {
+        const auto& name = cats[i].name;
+        auto it = index.find(name);
+        if (it == index.end() || it->second.empty()) continue;
+        m.link(i18n::name("category",name,name),g_catMenu,{},[i,mode] {
+            g_cat = int(i);
+            g_group = mode;
+            ui::get(g_catMenu).filter.clear();
+        }).val([n=it->second.size()] { return std::to_string(n); });
+    }
+}
+
+void addStandout(ui::Menu& m, const StandoutVehicle& row) {
+    const std::string name = i18n::name("standout",row.nameEn,row.nameEn);
+    const std::string id = util::fmt("%016llX|",(unsigned long long)row.baseKey)+row.setup;
+    const auto* v = &row;
+    m.action(name, "The game may not apply every part shown in this picture.", [v,name] {
+        util::log("standout %s model %s requested preset %08X",v->nameEn,v->model,v->preset);
+        spawn(v->baseKey,name,v->setup);
+    }).right([v] {
+        g_versionsKey = v->baseKey;
+        ui::push(g_versionsMenu);
+    },"Versions").thing("vehicle", id);
+    const auto* base = models::find(models::VEHICLES,row.baseKey);
+    if (!base || base->state < 0) m.na();
+}
+
+void searchStandouts(ui::Menu& m, const std::string& query) {
+    const auto q = util::lower(query);
+    if (q.empty()) return;
+    for (const auto& v : kStandoutVehicles)
+        if (util::lower(v.nameEn).find(q) != std::string::npos ||
+            util::lower(v.model).find(q) != std::string::npos ||
+            util::lower(i18n::name("standout",v.nameEn,v.nameEn)).find(q) != std::string::npos)
+            addStandout(m,v);
+}
+
+
 void searchPrompt(int menuId) {
     ui::textInput("Search vehicles (part of a name):", ui::get(menuId).filter, [menuId](const std::string& s) {
         ui::get(menuId).filter = s;
@@ -956,6 +1066,24 @@ int buildSpawner() {
     int id = ui::create("Vehicle Spawner", "vehicle_spawner");
     g_catMenu = ui::create("Category", "vehicle_category");
     g_searchMenu = ui::create("Search Vehicles", "vehicle_search");
+    g_baseMenu = ui::create("Standard Vehicles", "vehicle_category");
+    g_specialMenu = ui::create("Special Variants", "vehicle_category");
+    g_themeMenu = ui::create("Standout Vehicles", "vehicle_category");
+    g_themeList = ui::create("Standout Vehicles", "vehicle_category");
+    ui::get(g_baseMenu).rebuild = [](ui::Menu& m) { classLinks(m, Group::Standard); };
+    ui::get(g_specialMenu).rebuild = [](ui::Menu& m) { classLinks(m, Group::Special); };
+    ui::get(g_themeMenu).rebuild = [](ui::Menu& m) {
+        for (int i=0; i<kStandoutCollectionCount; ++i) {
+            const auto& group = kStandoutCollections[i];
+            m.link(i18n::tr(group.english),g_themeList,{},[i]{ g_theme=i; })
+              .val([n=group.count]{return std::to_string(n);});
+        }
+    };
+    ui::get(g_themeList).rebuild = [](ui::Menu& m) {
+        const auto& theme = kStandoutCollections[g_theme];
+        m.title = i18n::tr(theme.english);
+        for (int i=theme.first; i<theme.first+theme.count; ++i) addStandout(m,kStandoutVehicles[i]);
+    };
     vpreview::init();  // the selected vehicle's picture beside the menu (0.13.0)
     // Favorites (0.13.0): = on a vehicle or a version of it anywhere (a category, a search, Search All) puts it on
     // Favorites > Vehicles: Enter spawns it as from its category, Right lists every version of it.
@@ -965,6 +1093,8 @@ int buildSpawner() {
         if (bar == std::string::npos) return false;
         const uint64_t key = strtoull(id.substr(0, bar).c_str(), nullptr, 16);
         const std::string setup = id.substr(bar + 1);
+        for (const auto& v : kStandoutVehicles)
+            if (key == v.baseKey && setup == v.setup) { addStandout(m,v); return true; }
         auto& all = models::list(models::VEHICLES);
         for (size_t i = 0; i < all.size(); ++i) {
             if (all[i].key != key || all[i].setup != setup) continue;
@@ -982,6 +1112,7 @@ int buildSpawner() {
         std::vector<int> all(models::list(models::VEHICLES).size());
         for (size_t i = 0; i < all.size(); ++i) all[i] = int(i);
         addModelItems(m, all, q);
+        searchStandouts(m, q);
     }, [](const std::string& q) {
         ui::get(g_searchMenu).filter = q;
         ui::push(g_searchMenu);
@@ -993,7 +1124,12 @@ int buildSpawner() {
         m.title = i18n::name("category", cats[size_t(g_cat)].name, cats[size_t(g_cat)].name);
         m.action(util::fmt("Search in %s", i18n::tr(m.title).c_str()), "Filter this category by name.", [] { searchPrompt(ui::currentMenu()); });
         if (!m.filter.empty()) m.action("Clear Search", "Show the whole category again.", [] { ui::get(ui::currentMenu()).filter.clear(); ui::refresh(); });
-        addModelItems(m, cats[size_t(g_cat)].items, m.filter);
+        if (g_group == Group::Captured) addModelItems(m, cats[size_t(g_cat)].items, m.filter);
+        else {
+            auto groups = vehicleGroups();
+            auto& index = g_group == Group::Special ? groups.special : groups.base;
+            addModelItems(m, index[cats[size_t(g_cat)].name], m.filter);
+        }
     };
     ui::get(g_searchMenu).rebuild = [](ui::Menu& m) {
         m.action("Search...", "Type part of a model name, e.g. \"dom\" for every Dominator.", [] { searchPrompt(g_searchMenu); })
@@ -1002,6 +1138,7 @@ int buildSpawner() {
         std::vector<int> all(models::list(models::VEHICLES).size());
         for (size_t i = 0; i < all.size(); ++i) all[i] = int(i);
         addModelItems(m, all, m.filter);
+        searchStandouts(m, m.filter);
     };
 
     // Versions (0.11.1): every kit of a model and every preset of each, from the game files (data\vehicle_parts.txt). A
@@ -1036,28 +1173,6 @@ int buildSpawner() {
         }
         if (!total) m.info("No presets", "The game files list no presets for this vehicle: it has only the plain version.");
 
-        // Reference art belongs to a model, not necessarily to one of its spawn presets.
-        // This last, view-only row does not alter any existing action, favorite or preset order.
-        if (ui::settings.pictures) {
-            const auto& art = picture_keys::vehicleArt;
-            const auto first = std::lower_bound(std::begin(art), std::end(art), key,
-                [](const auto& b, uint64_t model) { return b.row < model; });
-            const auto last = std::find_if(first, std::end(art), [key](const auto& b) { return b.row != key; });
-            const int count = int(last - first);
-            if (count) {
-                static int index = 0;
-                static uint64_t previous = 0;
-                if (previous != key) index = 0;
-                previous = key;
-                std::vector<std::string> options;
-                for (int i = 1; i <= count; ++i) options.push_back(util::fmt("%d / %d", i, count));
-                m.list("Variant pictures", &index, std::move(options),
-                       "Browse the game's pictures for this model. These are references only, not spawn presets.")
-                    .picture([first, count, title] {
-                        return ui::PictureRef{"vehicle_art", first[std::clamp(index, 0, count - 1)].texture, title};
-                    });
-            }
-        }
     };
 
     ui::get(id).rebuild = [](ui::Menu& m) {
@@ -1094,16 +1209,19 @@ int buildSpawner() {
             .action(i18n::tr("Add Current Vehicle to List"), i18n::tr("Sit in any vehicle (a police car, a mission "
                     "car...) and press this: its model and version are saved under Captured with your name, so you "
                     "can spawn it any time."), [] { captureCurrent(); });
+        const auto groups = vehicleGroups();
+        m.link("Standard Vehicles", g_baseMenu, {}).val([n=groups.baseTotal]{return std::to_string(n);});
+        m.link("Special Variants", g_specialMenu, {}).val([n=groups.specialTotal]{return std::to_string(n);});
+        m.link("Standout Vehicles", g_themeMenu, {}).val([]{return std::to_string(kStandoutVehicleCount);});
         auto& cats = models::categories(models::VEHICLES);
         for (size_t c = 0; c < cats.size(); ++c) {
-            int n = visibleCount(cats[c]);
-            if (n == 0) continue;
-            int ci = int(c);
-            m.link(i18n::name("category", cats[c].name, cats[c].name), g_catMenu, util::fmt("%d vehicles. Select one to spawn it.", n), [ci] {
-                 g_cat = ci;
-                 ui::get(g_catMenu).filter.clear();
-             })
-                .val([n] { return util::fmt("%d", n); });
+            if (cats[c].name != "Captured") continue;
+            const int n = visibleCount(cats[c]);
+            if (n) m.link(i18n::name("category","Captured","Captured"),g_catMenu,{},[c]{
+                g_cat = int(c);
+                g_group = Group::Captured;
+                ui::get(g_catMenu).filter.clear();
+            }).val([n]{return std::to_string(n);});
         }
         m.toggle("Vehicle Pictures", vpreview::enabled(), "Shows the selected vehicle's own picture from the game in "
                  "a card beside the menu. Read from the game's files; nothing downloaded. Same as Settings > "

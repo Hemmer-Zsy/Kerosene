@@ -1,5 +1,6 @@
 // Build with src/ttpf.cpp. Optionally pass the path to the main UI texture store.
 #include "../src/variant_art.h"
+#include "../src/standout_catalog.inc"
 #include "../src/ttpf.h"
 #include <cassert>
 #include <cstdio>
@@ -47,16 +48,33 @@ int main(int argc, char** argv) {
         }
     }
     std::set<uint64_t> keys;
+    std::set<std::pair<uint64_t,std::string>> vehicleIds;
+    Binding vehicleArt[kStandoutVehicleCount];
+    int count = 0;
+    for (const auto& theme : kStandoutCollections) {
+        assert(theme.first == count && theme.count > 0);
+        count += theme.count;
+    }
+    assert(count == kStandoutVehicleCount);
+    for (int i = 0; i < count; ++i) {
+        const auto& row = kStandoutVehicles[i];
+        assert(vehicleIds.emplace(row.baseKey,row.setup).second);
+        vehicleArt[i] = {row.baseKey,row.texture};
+    }
+    std::sort(std::begin(vehicleArt),std::end(vehicleArt),[](Binding a,Binding b){return a.row < b.row;});
     verify("vehicles", vehicleArt, keys, true);
     verify("weapons", weaponArt, keys);
     verify("variants", variantArt, keys);
     verify("items", collectibleArt, keys);
-    assert(keys.size() == 988);
+    verify("tools", toolArt, keys);
+    assert(keys.size() == 999);
+    assert(std::size(toolArt) == 9);
     for (const auto& v : catalog::kVariants) assert(lookup(variantArt, v.mod));
     std::set<uint32_t> items, weapons;
     for (const auto& i : catalog::kItems) items.insert(i.hash);
     for (const auto& w : catalog::kCatalog) weapons.insert(w.hash);
     for (const auto& b : collectibleArt) assert(items.count(uint32_t(b.row)));
+    for (const auto& b : toolArt) assert(items.count(uint32_t(b.row)));
     for (const auto& b : weaponArt) assert(weapons.count(uint32_t(b.row)));
     std::printf("PASS %zu distinct keys\n", keys.size());
 }

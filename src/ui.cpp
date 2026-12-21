@@ -5448,6 +5448,43 @@ void textWithCaret(const std::string& v, size_t caret, bool all, bool caretOn, f
 
 }  // namespace
 
+// Optional local notes, keyed by the entire row ID. Never replace game text,
+// feed descriptive data to printf, or carry notes across languages.
+static void readSupplement(const std::string& kind, const std::string& id,
+                           const std::string& locale, preview_details::Details& info) {
+    if (kind!="vehicle" && kind!="ped" && kind!="item" && kind!="weapon" && kind!="weapon_variant") return;
+    struct Note { std::string source, facts, text; std::vector<std::string> fields; };
+    static std::string loaded;
+    static std::map<std::string,Note> notes;
+    if (loaded != locale) {
+        notes.clear();
+        auto load = [](const std::string& code) {
+            const auto path = util::dataDir()+L"previews\\notes-"+util::toWide(code)+L".tsv";
+            if (!util::fileExists(path)) return;
+            for (const auto& line : util::readLines(path)) {
+                if (line.empty() || line.front()=='#' || line.size()>4096) continue;
+                auto cols = util::split(line,'\t');
+                if (cols.size()<5 || cols[1].empty() || cols[2].empty()) continue;
+                Note n{cols[2],cols[3],cols[4],{}};
+                for (size_t i=5;i<cols.size() && n.fields.size()<6;++i)
+                    if (!cols[i].empty()) n.fields.push_back(cols[i]);
+                notes[cols[0]+"\t"+cols[1]] = std::move(n);
+            }
+        };
+        load("en-US");
+        if (locale!="en-US") load(locale);
+        loaded = locale;
+    }
+    auto it = notes.find(kind+"\t"+id);
+    if (it==notes.end()) return;
+    const Note& n = it->second;
+    if (!n.facts.empty() && (info.facts.empty() || info.collectible)) info.facts = n.facts;
+    if (!n.text.empty() && (info.description.empty() || info.collectible))
+        info.supplement = n.source + "  ·  " + n.text;
+    if (info.ratings.empty() && !info.collectible && !info.supplement.empty()) info.ratings = n.fields;
+}
+
+
 // The catalog and its language change independently of the texture cache.
 static const preview_details::Details& pictureDetails(const Thing& row) {
     static std::string language, kind, id;
@@ -5460,8 +5497,13 @@ static const preview_details::Details& pictureDetails(const Thing& row) {
         if (id.size() == 8 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
             const auto hash = uint32_t(strtoul(id.c_str(), nullptr, 16));
             if (kind == "item") items::describePicture(hash, data);
-            if (kind == "weapon" || kind == "weapon_variant") weapons::describePicture(hash, kind == "weapon_variant", data);
+            if (kind == "weapon" || kind == "base_icon" || kind == "weapon_variant")
+                weapons::describePicture(hash, kind == "weapon_variant", data);
         }
+        if (kind == "base_vehicle") readSupplement("vehicle",id+"|",language,data);
+        else if (kind == "base_icon") readSupplement("weapon",id,language,data);
+        else if (kind == "spooner") readSupplement("ped",id,language,data);
+        else readSupplement(kind,id,language,data);
     }
     return data;
 }
@@ -5483,6 +5525,7 @@ static void drawDetails(const preview_details::Details& info, const std::string&
     append(heading, th::TextSel, 2);
     append(info.facts, th::TextDim, 2);
     append(info.description, th::Text, 12);
+    append(info.supplement, th::TextDim, 8);
     if (lines.empty() && !barRows) return;
     const float h = lineH * float(lines.size() + barRows) + PY(20);
     vgrad(x, y, width, h, th::TitleBar, th::Panel);
@@ -5510,6 +5553,7 @@ void drawPictureCard(const Thing* thing, const std::string& label, float x, floa
     const auto& info = pictureDetails(*thing);
     const bool visible = fill->second(thing->id, &c);
     if (!visible && (info.empty() || c.loading)) { g_cardShown = CardShown{}; return; }
+    if (!info.title.empty()) c.title = info.title;
     if (c.title.empty()) c.title = label;
     // Do not restart the fade on every step of an RGB slider. Texture
     // slots can be reused, so never replay a stale ID while reloading.
@@ -5531,19 +5575,33 @@ void drawPictureCard(const Thing* thing, const std::string& label, float x, floa
     const float top = SnapY(titleTop + PY(6.f * (1.f - ease)));
     const float padX = PX(14), padY = PY(12);
     const float available = 0.985f - top;
-    // Portrait collectibles need their full front visible. Keep the caption outside the artwork.
-    if (!visible || (c.aspect < 0.9f && c.tex >= 0)) {
-        float below = top;
-        if (visible) {
-            const float h = std::min(ch, available * (info.empty() ? 0.85f : 0.60f));
-            const float width = h * c.aspect * (g_winH / g_winW);
-            if (h > 0.f) drawImage(c.tex, cx + (cw - width) * 0.5f, top, width, h, g_alpha);
-            below += h + PY(5);
-        }
-        drawDetails(info, c.title, cx, below, cw, 0.985f - below);
+    if (!visible) {
+        drawDetails(info,c.title,cx,top,cw,available);
         g_alpha = menuAlpha;
         return;
     }
+    if (c.tex >= 0 && c.aspect < 0.9f) {
+        // The entire printed card, including its footer, stays visible.
+        // Give the title, edition and catalog copy their own themed panel.
+        const float line = th::TextSmall * 1.5f;
+        const float gapY = PY(6);
+        const float reserve = std::min(available * 0.55f, line * 10 + PY(20));
+        const float imageH = std::min(available - reserve - gapY, (cw - padX*2) *
+                                      (g_winW / g_winH) / c.aspect + padY*2);
+        if (imageH > padY*2 && cw > padX*2) {
+            const float h = imageH - padY*2;
+            const float width = h * c.aspect * (g_winH / g_winW);
+            drawShadow(frame,cx,top,cw,imageH);
+            vgrad(cx,top,cw,imageH,th::TitleBar,th::Panel);
+            hgrad(cx,top,cw,PY(2),acc,acc2);
+            drawImage(c.tex,cx+(cw-width)*0.5f,top+padY,width,h,g_alpha);
+            drawFrameBorder(frame,cx,top,cw,top+imageH,imageH);
+            drawDetails(info,c.title,cx,top+imageH+gapY,cw,available-imageH-gapY);
+        } else drawDetails(info,c.title,cx,top,cw,available);
+        g_alpha = menuAlpha;
+        return;
+    }
+
     // glow (the theme's), then the picture or what stands in for it
     drawShadow(frame, cx, top, cw, ch);
     // A rounded menu (menu_radius, corner_radius): everything on the card is cut to the same corners.
@@ -6202,7 +6260,7 @@ void drawMenu() {
             if (!ref.kind) g_cardShown = CardShown{};
             else {
                 const bool model = !std::strcmp(ref.kind, "ped") || !std::strcmp(ref.kind, "spooner") ||
-                                   !std::strcmp(ref.kind, "vehicle_art");
+                                   !std::strcmp(ref.kind, "base_vehicle");
                 const Thing target{ref.kind, util::fmt(model ? "%016llX" : "%08llX", (unsigned long long)ref.key)};
                 drawPictureCard(&target, ref.title.empty() ? cur->label : ref.title, x, w, menuTop + th::BannerH);
             }

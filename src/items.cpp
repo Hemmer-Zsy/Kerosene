@@ -18,6 +18,7 @@
 // UI fiber (menu callbacks, the counts: natives without waits); gives on the worker fiber.
 #include "kerosene.h"
 #include "preview_details.h"
+#include "variant_art.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -294,8 +295,10 @@ void buildCategory(ui::Menu& m) {
         Tally t;
         std::string names;
         int listed = 0;
+        uint32_t preview = 0;
         for (size_t j = i; j < kItemCount && kItems[j].group == g && kItems[j].cat == g_cat; ++j) {
             const bool miss = missing(kItems[j]);
+            if (!preview && (!g_missingOnly || miss)) preview = kItems[j].hash;
             ++t.total;
             t.mine += !miss;
             t.shown += !g_missingOnly || miss;
@@ -306,7 +309,7 @@ void buildCategory(ui::Menu& m) {
         if (t.total == 1) { itemRow(m, it); continue; }
         const std::string v = util::fmt("%d / %d", t.mine, t.total);
         m.link(groupName(g), g_groupPage, names, [g] { g_group = g; }).val([v] { return v; })
-            .picture("item", it.hash);
+            .picture("item", preview);
         if (expCat(g_cat)) m.exp();
     }
     if (m.items.empty()) m.info("Nothing Missing", g_missingOnly ? "You have everything here (Missing Only is on)." : "");
@@ -410,7 +413,15 @@ const int& testAmount() { return g_amount; }
 
 void describePicture(uint32_t hash, preview_details::Details& details) {
     const auto* item = findItem(hash);
-    if (item && *item->desc) details.description = i18n::nameHash("item_desc", hash, item->desc);
+    if (!item) return;
+    if (*item->desc) details.description = i18n::nameHash("item_desc", hash, item->desc);
+    if (item->cat == 0 && picture_keys::lookup(picture_keys::collectibleArt, hash)) {
+        details.collectible = true;
+        details.title = shownName(*item);
+        details.facts = catName(item->cat);
+    } else if (picture_keys::lookup(picture_keys::toolArt, hash)) {
+        details.facts = catName(item->cat);
+    }
 }
 
 int buildMenu() {

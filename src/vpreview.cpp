@@ -14,6 +14,7 @@
 // research/vehicles/PICTURES.md.
 #include "kerosene.h"
 #include "variant_art.h"
+#include "standout_catalog.inc"
 #include "extra_picture_keys.h"
 #include "preview_store.h"
 #include <initializer_list>
@@ -445,6 +446,17 @@ bool fill(const std::string& id, ui::Card* c) {
     const uint64_t key = strtoull(id.substr(0, bar).c_str(), nullptr, 16);
     const models::Model* m = models::find(models::VEHICLES, key);
     if (!m || !ui::settings.pictures) return false;
+    // A model may have many different pictures. Match the entire favorite key.
+    if (bar != std::string::npos && bar+1 < id.size()) {
+        for (const auto& v : kStandoutVehicles) {
+            if (v.baseKey != key || id.compare(bar+1, std::string::npos, v.setup) != 0) continue;
+            bool pending = false;
+            if (!picture(v.texture, c, false, false, &pending)) return false;
+            c->tags.push_back(i18n::tr("Standout Vehicles"));
+            return true;
+        }
+        c->tags.push_back(i18n::tr("Base model"));
+    }
     // the name is the row's (a version's own name too); tags: its category, then its spawn code
     if (!picture(ttpf::name64(textureName(m->name)), c, false, true)) return false;
     if (!m->category.empty()) c->tags.push_back(i18n::name("category", m->category, m->category));
@@ -486,7 +498,10 @@ void init() {
         return true;
     });
     ui::cardFor("base_icon", [](const std::string& id, ui::Card* c) {
-        if (!mapped(picture_keys::weapons, 8, true)(id, c)) return false;
+        if (!validItemId(id)) return false;
+        bool pending = false;
+        if (!artwork(picture_keys::weaponArt, id, c, &pending) &&
+            (pending || !mapped(picture_keys::weapons, 8, true)(id, c))) return false;
         c->tags.push_back(i18n::tr("Base icon"));
         return true;
     });
@@ -509,11 +524,6 @@ void init() {
         return true;
     });
     ui::cardFor("ped", mapped(picture_keys::animals, 16, false));
-    ui::cardFor("vehicle_art", [](const std::string& id, ui::Card* c) {
-        if (id.size() != 16 || id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
-        bool pending = false;
-        return picture(strtoull(id.c_str(), nullptr, 16), c, false, false, &pending);
-    });
     ui::cardFor("weapon", [](const std::string& id, ui::Card* c) {
         if (!validItemId(id)) return false;
         bool pending = false;
@@ -534,6 +544,14 @@ void init() {
     ui::cardFor("item", [](const std::string& id, ui::Card* c) {
         if (!validItemId(id)) return false;
         bool pending = false;
+        if (artwork(picture_keys::toolArt, id, c, &pending)) {
+            if (c->aspect == 1.f) {
+                c->iconAspect = c->aspect;
+                c->aspect = 2.f;
+            }
+            return true;
+        }
+        if (pending) return false;
         if (artwork(picture_keys::collectibleArt, id, c, &pending)) return true;
         if (pending) return false;
         if (mapped(picture_keys::items, 8, true)(id, c)) return true;
