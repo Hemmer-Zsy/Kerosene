@@ -17,6 +17,7 @@
 // marked found, once (never counted up twice). Missing Only hides what you have and what the registry has as found.
 // UI fiber (menu callbacks, the counts: natives without waits); gives on the worker fiber.
 #include "kerosene.h"
+#include "catalog_cards.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -70,7 +71,13 @@ const char* catDesc(int c) {
 }
 
 std::string catName(int c) { return i18n::name("category", kItemCats[c], kItemCats[c]); }
-std::string shownName(const CatItem& it) { return i18n::nameHash("item", it.hash, it.name); }
+std::string shownName(const CatItem& it) {
+    if (it.cat==0) {
+        auto label=cards::cardLabel(it.hash);
+        if (!label.empty()) return label;
+    }
+    return cards::goodName(it.hash,i18n::nameHash("item",it.hash,it.name));
+}
 std::string groupName(int g) { return i18n::name("item_group", kItemGroups[g], kItemGroups[g]); }
 const CatItem* findItem(uint32_t h) {
     for (const CatItem& it : kItems)
@@ -246,6 +253,12 @@ void giveJob(uint32_t h, std::string nm) {
 std::string rowDesc(const CatItem& it) {
     std::string d = *it.desc ? i18n::nameHash("item_desc", it.hash, it.desc) : std::string();
     const int c = it.cat;
+    if (c!=0) d=cards::goodInfo(it.hash,d);
+    if (c == 0) {
+        // The trainer has a Turkish back-of-card summary. The game's front blurb is a different field.
+        auto original=cards::description(it.hash);
+        d=i18n::language()=="tr-TR" ? i18n::nameHash("item_desc",it.hash,original) : original;
+    }
     const char* note = c == kCatStory ? "A mission item: outside its mission it may do nothing or confuse it (save "
                                         "first)."
                      : c == kCatHidden ? "In the game's files with no name of its own: it may do nothing."
@@ -259,6 +272,7 @@ void itemRow(ui::Menu& m, const CatItem& it) {
     const uint32_t h = it.hash;
     const std::string nm = shownName(it);
     m.action(nm, rowDesc(it), [h, nm] { giveJob(h, nm); }).val([h] { return haveText(h); }).thing("item", util::fmt("%08X", h));
+    if (it.cat==0) m.originalLabel();
     if (expCat(it.cat)) m.exp();
 }
 // Items of a category in a group (0: none), as listed; Missing Only filtered.
@@ -275,10 +289,77 @@ Tally tally(int cat) {
     return t;
 }
 
+// STAKS keeps the original spawner actions, ownership filter and favorite IDs.
+int g_deckPage = -1, g_editionPage = -1, g_deck = -1, g_subject = -1;
+void deckRows(ui::Menu& m) {
+    refreshHave();
+    m.title = cards::packName(g_deck);
+    std::map<int,std::vector<const CatItem*>> subjects;
+    for (const auto& p : cards::packs)
+        if (p.deck == g_deck)
+            if (auto* it = findItem(p.id)) subjects[p.subject].push_back(it);
+    for (const auto& group : subjects) {
+        int have = 0;
+        const CatItem* first = nullptr;
+        for (const auto* it : group.second) {
+            const bool miss = missing(*it);
+            if (!miss) ++have;
+            if (!first && (!g_missingOnly || miss)) first = it;
+        }
+        if (!first) continue;
+        if (group.second.size() == 1) {
+            itemRow(m,*first);
+            if (!m.items.empty()) {
+                auto label=cards::subject(first->hash);
+                if (!label.empty()) m.items.back().label=label;
+                m.val([have]{return util::fmt("%d / 1",have);});
+            }
+            continue;
+        }
+        const auto name = cards::subject(first->hash);
+        auto n = util::fmt("%d / %d",have,int(group.second.size()));
+        m.link(name.empty()?shownName(*first):name, g_editionPage, {}, [subject = group.first] { g_subject = subject; }).originalLabel()
+            .val([n]{return n;}).picture("card_subject",first->hash);
+    }
+    if (m.items.empty()) m.info("Nothing Missing", "You have every one of these (Missing Only is on).");
+}
+void editionRows(ui::Menu& m) {
+    refreshHave();
+    for (const auto& p : cards::packs) {
+        if (p.deck!=g_deck || p.subject!=g_subject) continue;
+        const auto* it=findItem(p.id);
+        if (!it) continue;
+        if (m.items.empty()) {
+            m.title=cards::subject(it->hash);
+            if (m.title.empty()) m.title=shownName(*it);
+        }
+        if (!g_missingOnly || missing(*it)) itemRow(m,*it);
+    }
+    if (m.items.empty()) m.info("Nothing Missing", "You have every one of these (Missing Only is on).");
+}
+void listDecks(ui::Menu& m) {
+    Tally totals[std::size(cards::decks)]{};
+    for (const auto& p : cards::packs) {
+        auto* it=findItem(p.id);
+        if (!it) continue;
+        auto& t=totals[p.deck];
+        ++t.total;
+        if (!missing(*it)) ++t.mine;
+    }
+    for (int i=0; i<int(std::size(totals)); ++i) {
+        const auto& t=totals[i];
+        if (!t.total || (g_missingOnly && t.total==t.mine)) continue;
+        auto n=util::fmt("%d / %d",t.mine,t.total);
+        m.link(cards::packName(i),g_deckPage,{},[i]{ g_deck=i; }).originalLabel().val([n]{return n;});
+    }
+    if (m.items.empty()) m.info("Nothing Missing", "You have every one of these (Missing Only is on).");
+}
+
 void buildCategory(ui::Menu& m) {
     if (g_cat < 0 || g_cat >= kCatCount) return;
     refreshHave();
     m.title = catName(g_cat);
+    if (g_cat == 0) return listDecks(m);
     int lastGroup = -1;
     for (size_t i = 0; i < kItemCount; ++i) {
         const CatItem& it = kItems[i];
@@ -407,6 +488,17 @@ void buildMain(ui::Menu& m) {
 std::function<bool(uint32_t, int, std::string*)> simGive;
 const int& testAmount() { return g_amount; }
 
+cards::Data itemDetails(uint32_t id) {
+    cards::Data out;
+    auto it=findItem(id);
+    if (!it || it->cat==0) return out;
+    out.kind=cards::Data::Good;
+    out.title=shownName(*it);
+    out.tags.push_back(catName(it->cat));
+    auto desc=*it->desc ? i18n::nameHash("item_desc",it->hash,it->desc) : std::string();
+    out.description=cards::goodInfo(id,desc);
+    return out;
+}
 int buildMenu() {
     // Favorites (0.13.0): = on an item anywhere puts it on Favorites > Items, given from there as from its category.
     favorites::addKind("item", "Items", "Your favorite items: Enter adds one to your inventory (the Amount set in Item Spawner).",
@@ -418,6 +510,11 @@ int buildMenu() {
     });
     g_main = ui::create("Item Spawner", "item_spawner");
     g_catPage = ui::create("Items", "item_category");
+    g_deckPage = ui::create("STAKS Cards","staks_pack");
+    g_editionPage = ui::create("STAKS Cards","staks_editions");
+    ui::get(g_deckPage).catalogTitle=ui::get(g_editionPage).catalogTitle=true;
+    ui::get(g_deckPage).rebuild = deckRows;
+    ui::get(g_editionPage).rebuild = editionRows;
     g_groupPage = ui::create("Items", "item_group");
     g_resultsPage = ui::create("Search Results", "item_results");
     ui::get(g_main).rebuild = buildMain;
