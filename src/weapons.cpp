@@ -1045,12 +1045,20 @@ std::string rowDesc(const Weapon& w) {
     if (s.empty()) s = i18n::tr("Into your hands with full ammo.");
     return s;
 }
+static void cancelDraw();
+static bool retryAfterMenu(const Ped& p, uint32_t hash, uint32_t initial);
 void giveJob(uint32_t h, std::string nm) {
     jobs::post(util::fmt("Giving %s", nm.c_str()).c_str(), [h, nm] {
+        cancelDraw();
+        const Ped player = game::me();
+        if (!player.valid() || !game::exists(player) || ENTITY::IS_ENTITY_DEAD(player)) return;
+        const auto initial = currentWeapon(player);
         bool held = true;
-        if (!give(game::me(), h, true, &held)) return util::notify("The game didn't take the %s (the log says why)", nm.c_str());
+        if (!give(player, h, true, &held)) return util::notify("The game didn't take the %s (the log says why)", nm.c_str());
         g_bodyAt = -1;
         if (held) util::notify("%s", nm.c_str());
+        else if (game::me() == player && ui::isOpen() && retryAfterMenu(player, h, initial))
+            util::notify("%s added. Close the menu to draw it.", nm.c_str());
         else util::notify("%s: it's yours, but the game won't put it in your hands here (try the weapon wheel)", nm.c_str());
     });
 }
@@ -1078,52 +1086,18 @@ void giveRow(ui::Menu& m, const Weapon& w) {
 // ("weapons: variant"). The 15 Dec tests: a part given to the character is accepted (status 5) and lands nowhere.
 // Not used: _ADD_INVENTORY_ITEM_TO_PED (0xCB938A84ADA7AA53, VISE's ped, item, slot, reason): it faulted in game
 // (0xC0000005) and the game hung after it.
-bool partOn(int inv, const uint64_t guid[2]) {
-    PartRec r;
-    return recOf(inv, guid, &r) && r.b[0x28] != 0;  // +0x28: worn / fitted
-}
-// Worker fiber. Returns "" when the part is on, else what stopped it.
-std::string giveVariant(const Ped& p, const CatVariant& v) {
-    if (!give(p, v.base, true)) return "gun";
-    const int inv = INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED(p);
-    if (inv == 0 || inv == -1) return "inventory";
-    uint64_t ch[2];
-    if (!characterNode(p, inv, ch)) {
-        util::log("weapons: variant %s: no character node in inventory %d", v.name, inv);
-        return "inventory";
-    }
-    Found gun, part;
-    int copies = 0;
-    if (!findUnder(inv, ch, v.base, &gun, 0x7A78C04Du, &copies) && !findUnder(inv, ch, v.base, &gun, 0, &copies)) {
-        util::log("weapons: variant %s: the %08X isn't under your character", v.name, v.base);
-        return "part";
-    }
-    PartRec br;  // what the weapon's base slot holds (logged)
-    uint32_t baseItem = 0;
-    for (uint32_t i = 0; recOf(inv, gun.guid, &br) && i < br.kids(); ++i) {
-        PartRec k;
-        if (childOf(inv, gun.guid, i, &k) && k.slot() == v.slot) { baseItem = k.item(); break; }
-    }
-    // 0.13.0: as Customize Weapons fits a part, into the gun's own slot (the base slot), the GUID as the game's slot search
-    // writes it, the add request (Maxello1's #122) where the slot is full; then the standard base part taken off, so the
-    // variant is the one you see (in game, 16 Dec: left on, the gun still showed the standard one).
-    (void)part;
-    std::string how;
-    const std::string r = wmods::fit(p, v.base, v.mod, v.slot, &how);
-    util::log("weapons: variant %s (%08X for %08X, slot %08X): part in slot %08X under %08X (%s), the base slot held %08X, %s", v.name,
-              v.mod, v.base, v.slot, v.slot, v.base, how.empty() ? "on the weapon already" : how.c_str(), baseItem,
-              r.empty() ? "on" : r.c_str());
-    WEAPON::SET_CURRENT_PED_WEAPON(p, v.base, TRUE, 0, FALSE, FALSE, 0);
-    if (r.empty()) wmods::redraw(p, v.base);  // the variant is what you see
-    if (r.empty()) return "";
-    return r == "equip" ? "equip" : "part";
-}
+#include "variant_draw.inc"
+std::string giveVariant(const Ped& p, const CatVariant& v) { return fitAndDraw(p, v); }
 void variantJob(const CatVariant* v) {
     const std::string nm = i18n::nameHash("weapon", v->mod, v->name), gun = shownName(v->base);
     jobs::post(util::fmt("Giving %s", nm.c_str()).c_str(), [v, nm, gun] {
         const std::string r = giveVariant(game::me(), *v);
+        util::log("variant %08X on %08X: %s", v->mod, v->base, r.empty() ? "in hand" : r.c_str());
         g_bodyAt = -1;
         if (r.empty()) util::notify("%s", nm.c_str());
+        else if (r == "pending") util::notify("%s fitted. Close the menu to draw it.", nm.c_str());
+        else if (r == "undrawn") util::notify("%s fitted but not drawn.", nm.c_str());
+        else if (r == "verify") util::notify("Could not verify %s.", nm.c_str());
         else if (r == "gun") util::notify("The game didn't take the %s (the log says why)", gun.c_str());
         else if (r == "inventory") util::notify("%s: only Jason and Lucia keep weapon parts", nm.c_str());
         else util::notify("%s given; the game wouldn't fit the %s part (the log says why)", gun.c_str(), nm.c_str());
@@ -1346,6 +1320,7 @@ void tick(double now) {
     if (!p.valid()) return;
     if (!g_validated && models::validationDone()) validate();  // once, after the model checks
     if (g_noReload) WEAPON::SET_PED_INFINITE_AMMO_CLIP(p, TRUE);
+    resumeVariant(now, p);
     wmods::tick(now);  // No Spread / No Recoil (Gamen0ut's #242)
     if (g_infAmmo && now >= g_nextAmmo) {
         g_nextAmmo = now + 0.25;
@@ -1390,10 +1365,7 @@ std::string label(uint32_t w) {
 }
 void giveMe(uint32_t w) {
     const std::string nm = label(w).empty() ? util::fmt("0x%08X", w) : label(w);
-    jobs::post(util::fmt("Giving %s", nm.c_str()).c_str(), [w, nm] {
-        if (give(game::me(), w, true)) { g_bodyAt = -1; util::notify("%s", nm.c_str()); }
-        else util::notify("The game didn't take the %s (the log says why)", nm.c_str());
-    });
+    giveJob(w, nm);
 }
 int variantsMenu() { return g_varMenu; }
 // Weapon customization (0.13.0) links a gun's own variants: the page, set to that gun; *count how many it has.
