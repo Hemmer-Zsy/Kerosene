@@ -52,6 +52,7 @@ bool g_validated = false;
 int g_rejected = 0;         // catalog weapons IS_WEAPON_VALID said no to
 int g_catMenu = -1, g_cat = 0;
 int g_varMenu = -1, g_varGunPage = -1, g_makerMenu = -1, g_makerPage = -1, g_maker = 0;
+int g_varCatPage = -1, g_varCat = -1;
 uint32_t g_varGun = 0;  // the weapon whose unique variants the page shows
 constexpr int kCatCount = int(sizeof kCatNames / sizeof kCatNames[0]);
 constexpr int kCatStory = kCatCount - 2, kCatHidden = kCatCount - 1;  // "Story & NPC Versions", "Hidden & Unused"
@@ -1158,6 +1159,7 @@ int buildMenu() {
     int giveM = ui::create("Give Weapons", "give_weapons");
     g_catMenu = ui::create("Category", "weapon_category");
     g_varMenu = ui::create("Unique Variants", "weapon_variants");
+    g_varCatPage = ui::create("Category", "weapon_category");
     g_varGunPage = ui::create("Variants", "weapon_variants_of");
     g_makerMenu = ui::create("By Manufacturer", "weapon_makers");
     g_makerPage = ui::create("Manufacturer", "weapon_maker");
@@ -1192,6 +1194,11 @@ int buildMenu() {
 
     ui::get(giveM).rebuild = [](ui::Menu& m) {
         validate();
+        m.link("Unique Variants", g_varMenu,
+               "Choose a category and a weapon to see its unique variants. Selecting a variant gives you the "
+               "weapon with that part fitted.")
+            .val([] { return util::fmt("%zu", g_variants.size()); })
+            .markNew("0.13.0");
         m.action("Search Weapons", "Find any weapon or unique variant by typing its name.", [] { search::openIn("Weapons"); })
             .val([] { return std::string("/"); })
             .markNew("0.13.0");
@@ -1207,11 +1214,6 @@ int buildMenu() {
             if (k >= kCatStory) m.exp();
             if (k >= kCatStory || k == 9 || k >= 13) m.markNew("0.13.0");  // Special Guns, Sports & Toys, Gadgets, Story, Hidden
         }
-        m.link("Unique Variants", g_varMenu,
-               "Every one-of-a-kind weapon by the gun it's built on: shop exclusives (The Silver 1922...), story "
-               "signatures and named ones (Raul's 1922...). Gives the gun, then fits its part.")
-            .val([] { return util::fmt("%zu", g_variants.size()); })
-            .markNew("0.13.0");
         m.link("By Manufacturer", g_makerMenu, "Every gun by the company that makes it, with its unique variants.")
             .markNew("0.13.0");
         m.info("Weapons Found", "From the game's own item catalog: the weapons this game accepts, of all it defines.",
@@ -1245,9 +1247,26 @@ int buildMenu() {
     };
     ui::get(g_varMenu).rebuild = [](ui::Menu& m) {
         validate();
-        std::vector<uint32_t> guns;  // in catalog order (g_variants is sorted by its weapon)
+        int counts[kCatCount] = {};
         for (const CatVariant* v : g_variants)
+            if (const Weapon* w = find(v->base)) ++counts[w->cat];
+        for (int k : g_cats) {
+            if (!counts[k]) continue;
+            m.link(i18n::name("category", kCatNames[k], kCatNames[k]), g_varCatPage, {}, [k] { g_varCat = k; })
+                .val([n = counts[k]] { return std::to_string(n); });
+        }
+        if (g_variants.empty()) m.info("Unique Variants", "None of their guns are weapons in this build.", [] { return std::string("0"); });
+    };
+    ui::get(g_varCatPage).rebuild = [](ui::Menu& m) {
+        validate();
+        if (g_varCat < 0 || g_varCat >= kCatCount) return;
+        m.title = i18n::name("category", kCatNames[g_varCat], kCatNames[g_varCat]);
+        std::vector<uint32_t> guns;  // preserve the original variant catalog order
+        for (const CatVariant* v : g_variants) {
+            const Weapon* w = find(v->base);
+            if (!w || w->cat != g_varCat) continue;
             if (std::find(guns.begin(), guns.end(), v->base) == guns.end()) guns.push_back(v->base);
+        }
         for (uint32_t g : guns) {
             int n = 0;
             std::string names;
@@ -1255,7 +1274,6 @@ int buildMenu() {
                 if (v->base == g) names += std::string(n++ ? ", " : "") + i18n::nameHash("weapon", v->mod, v->name);
             m.link(shownName(g), g_varGunPage, names, [g] { g_varGun = g; }).picture("weapon", g).val([n] { return util::fmt("%d", n); });
         }
-        if (g_variants.empty()) m.info("Unique Variants", "None of their guns are weapons in this build.", [] { return std::string("0"); });
     };
     ui::get(g_varGunPage).rebuild = [](ui::Menu& m) {
         validate();

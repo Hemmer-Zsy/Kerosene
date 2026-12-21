@@ -23,7 +23,9 @@ std::vector<Vehicle> g_spawned;  // what this spawner made that may still exist,
 int g_catMenu = -1, g_searchMenu = -1, g_versionsMenu = -1;
 uint64_t g_versionsKey = 0;  // the model the Versions page lists
 int g_cat = 0, g_theme = 0;
-int g_baseMenu, g_specialMenu, g_themeMenu, g_themeList;
+int g_baseMenu, g_specialMenu, g_themeMenu, g_themeClasses, g_themeList;
+std::string g_themeClass;
+std::vector<int> g_themeRows;  // indices in kStandoutVehicles, not the runtime model list
 enum class Group { Standard, Special, Captured };
 Group g_group = Group::Standard;
 std::string g_lastName;
@@ -1069,20 +1071,51 @@ int buildSpawner() {
     g_baseMenu = ui::create("Standard Vehicles", "vehicle_category");
     g_specialMenu = ui::create("Special Variants", "vehicle_category");
     g_themeMenu = ui::create("Standout Vehicles", "vehicle_category");
-    g_themeList = ui::create("Standout Vehicles", "vehicle_category");
+    g_themeClasses = ui::create("Standout Vehicles", "vehicle_category");
+    g_themeList = ui::create("Category", "vehicle_category");
     ui::get(g_baseMenu).rebuild = [](ui::Menu& m) { classLinks(m, Group::Standard); };
     ui::get(g_specialMenu).rebuild = [](ui::Menu& m) { classLinks(m, Group::Special); };
     ui::get(g_themeMenu).rebuild = [](ui::Menu& m) {
         for (int i=0; i<kStandoutCollectionCount; ++i) {
             const auto& group = kStandoutCollections[i];
-            m.link(i18n::tr(group.english),g_themeList,{},[i]{ g_theme=i; })
+            m.link(i18n::tr(group.english),g_themeClasses,{},[i]{ g_theme=i; })
               .val([n=group.count]{return std::to_string(n);});
         }
     };
-    ui::get(g_themeList).rebuild = [](ui::Menu& m) {
+    ui::get(g_themeClasses).rebuild = [](ui::Menu& m) {
         const auto& theme = kStandoutCollections[g_theme];
         m.title = i18n::tr(theme.english);
-        for (int i=theme.first; i<theme.first+theme.count; ++i) addStandout(m,kStandoutVehicles[i]);
+        // Pick the first base category, as in Standard Vehicles. Captures,
+        // presets and runtime aliases (e.g. Boats) must not duplicate a row.
+        const auto& cats = models::categories(models::VEHICLES);
+        const auto& modelsList = models::list(models::VEHICLES);
+        std::map<uint64_t, size_t> firstClass;
+        for (size_t c = 0; c < cats.size(); ++c) {
+            if (cats[c].name == "Captured") continue;
+            for (int index : cats[c].items) {
+                const auto& model = modelsList[size_t(index)];
+                if (model.setup.empty()) firstClass.emplace(model.key, c);
+            }
+        }
+        // Retain catalog order and the full preset identity even when two
+        // entries in a theme are variants of the same base model.
+        std::vector<std::vector<int>> groups(cats.size() + 1);
+        for (int i = theme.first; i < theme.first + theme.count; ++i) {
+            auto it = firstClass.find(kStandoutVehicles[i].baseKey);
+            groups[it == firstClass.end() ? cats.size() : it->second].push_back(i);
+        }
+        for (size_t c = 0; c < groups.size(); ++c) {
+            if (groups[c].empty()) continue;
+            const std::string name = c == cats.size() ? "Other" : cats[c].name;
+            m.link(i18n::name("category", name, name), g_themeList, {}, [name, rows = groups[c]] {
+                g_themeClass = name;
+                g_themeRows = rows;
+            }).val([n = groups[c].size()] { return std::to_string(n); });
+        }
+    };
+    ui::get(g_themeList).rebuild = [](ui::Menu& m) {
+        m.title = i18n::name("category", g_themeClass, g_themeClass);
+        for (int i : g_themeRows) addStandout(m, kStandoutVehicles[i]);
     };
     vpreview::init();  // the selected vehicle's picture beside the menu (0.13.0)
     // Favorites (0.13.0): = on a vehicle or a version of it anywhere (a category, a search, Search All) puts it on
@@ -1176,6 +1209,10 @@ int buildSpawner() {
     };
 
     ui::get(id).rebuild = [](ui::Menu& m) {
+        const auto groups = vehicleGroups();
+        m.link("Standout Vehicles", g_themeMenu, {}).val([] { return std::to_string(kStandoutVehicleCount); });
+        m.link("Special Variants", g_specialMenu, {}).val([n = groups.specialTotal] { return std::to_string(n); });
+        m.link("Standard Vehicles", g_baseMenu, {}).val([n = groups.baseTotal] { return std::to_string(n); });
         m.toggle("Spawn Inside", &g_spawnInside, "Puts you in the driver's seat as soon as it spawns. Off: it "
                  "appears in the nearest clear spot ahead.")
             .toggle("Despawn Previous", &g_despawnPrev, "One spawned vehicle at a time: the last one is deleted when "
@@ -1209,10 +1246,6 @@ int buildSpawner() {
             .action(i18n::tr("Add Current Vehicle to List"), i18n::tr("Sit in any vehicle (a police car, a mission "
                     "car...) and press this: its model and version are saved under Captured with your name, so you "
                     "can spawn it any time."), [] { captureCurrent(); });
-        const auto groups = vehicleGroups();
-        m.link("Standard Vehicles", g_baseMenu, {}).val([n=groups.baseTotal]{return std::to_string(n);});
-        m.link("Special Variants", g_specialMenu, {}).val([n=groups.specialTotal]{return std::to_string(n);});
-        m.link("Standout Vehicles", g_themeMenu, {}).val([]{return std::to_string(kStandoutVehicleCount);});
         auto& cats = models::categories(models::VEHICLES);
         for (size_t c = 0; c < cats.size(); ++c) {
             if (cats[c].name != "Captured") continue;
