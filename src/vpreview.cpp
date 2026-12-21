@@ -13,7 +13,9 @@
 // and afkarxyz's #151 (picture packs); the store's format is from bcpack-rs (Ahmet Dedeler) and the research notes in
 // research/vehicles/PICTURES.md.
 #include "kerosene.h"
+#include "catalog_cards.h"
 #include "extra_picture_keys.h"
+#include "catalog_art.h"
 #include "vpreview_store.h"
 #include "scooter_focus.h"    // 0.14.2: ScooterBros (Daniel210191's #257)
 #if __has_include("ttpf.h")
@@ -330,6 +332,7 @@ void worker() {
         }
         Slot& s = g_slots[best];
         if (!s.model.empty()) g_entries[s.model] = Entry{};
+        s.model.clear();
         bool shown = false;
         if (s.tex < 0) {
             s.tex = pixtex::create(pic.bgra.data(), pic.width, pic.height);
@@ -405,6 +408,10 @@ bool fillVehicle(const models::Model* m, ui::Card* c, bool hideMissing = false) 
     if (e.state == State::None && !g_storeOpen && util::now() - g_lookedAt.load() > kLookAgain) e = Entry{};
     switch (e.state) {
     case State::Ready:
+        if (e.slot<0 || size_t(e.slot)>=kSlots || g_slots[size_t(e.slot)].model!=m->name) {
+            e=Entry{};
+            return false;
+        }
         c->tex = g_slots[size_t(e.slot)].tex;
         g_slots[size_t(e.slot)].used = g_useClock++;
         return true;
@@ -455,6 +462,10 @@ bool fillTexture(uint64_t key, ui::Card* c, bool icon) {
     if (e.state == State::None && !g_storeOpen && util::now() - g_lookedAt.load() > kLookAgain) e = Entry{};
     switch (e.state) {
     case State::Ready:
+        if (e.slot<0 || size_t(e.slot)>=kSlots || g_slots[size_t(e.slot)].model!=entry) {
+            e=Entry{};
+            return false;
+        }
         c->tex = g_slots[size_t(e.slot)].tex;
         if (icon) c->iconAspect = g_slots[size_t(e.slot)].aspect;
         g_slots[size_t(e.slot)].used = g_useClock++;
@@ -570,7 +581,25 @@ void drawPhone(double now) {
 
 bool* enabled() { return &ui::settings.pictures; }  // Settings > Appearance > Picture Previews (saved there)
 void init() {
-    ui::cardFor("vehicle", fill);
+    ui::cardFor("vehicle", [](const std::string& id, ui::Card* c) {
+        if (!ui::settings.pictures) return false;
+        auto split=id.find('|');
+        if (split!=16 || id.substr(0,split).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos) return fill(id,c);
+        auto key=strtoull(id.substr(0,split).c_str(),nullptr,16);
+        auto setup=id.substr(split+1);
+        const auto* m=models::find(models::VEHICLES,key);
+        if (!m || m->category=="Captured") return fill(id,c);
+        const auto* v=cards::standout(key,setup);
+        auto category=i18n::name("category",m->category,m->category);
+        c->detail=cards::vehicle(m->name,category,setup,v);
+        if (c->detail.kind==cards::Data::None) return fill(id,c);
+        const auto kit=v ? 0 : cards::kitPicture(m->name,setup);
+        const bool ready=(v || kit) ? fillTexture(v?v->texture:kit,c,false) : fillVehicle(m,c,true);
+        if (c->loading) return false;
+        c->tags=c->detail.tags;
+        c->title=c->detail.title;
+        return (ready && c->tex>=0) || !c->detail.description.empty() || !c->detail.line.empty();
+    });
     ui::cardFor("base_vehicle", [](const std::string& id, ui::Card* c) {
         if (!fill(id, c)) return false;
         c->tags.front() = i18n::tr("Base model");
@@ -601,26 +630,72 @@ void init() {
         c->tags.push_back("#" + id.substr(2));
         return true;
     });
-    // 0.14.2 (#151): Model Changer's and the Ped Spawner's animals, Give Weapons, the unique variants (their gun's icon,
-    // as the game has none of its own for them), the Item Spawner, the Spooner's props
-    ui::cardFor("ped", [](const std::string& id, ui::Card* c) { return fillFrom(picture_keys::animals, id, 16, c, false); });
-    ui::cardFor("weapon", [](const std::string& id, ui::Card* c) { return fillFrom(picture_keys::weapons, id, 8, c, true); });
-    ui::cardFor("weapon_variant", [](const std::string& id, ui::Card* c) {
-        if (id.size() != 8 || id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
-        const uint32_t base = weapons::variantPictureBase(uint32_t(strtoul(id.c_str(), nullptr, 16)));
-        if (!fillTexture(picture_keys::lookup(picture_keys::weapons, base), c, true)) return false;
-        c->tags.push_back(i18n::tr("Base icon"));
+    // Weapons and collectible faces use their own studio keys. Other categories retain the upstream artwork.
+    auto animal=[](const std::string& id, ui::Card* c) {
+        if (!fillFrom(picture_keys::animals,id,16,c,false)) return false;
+        if (c->loading) return false;
+        if (c->tex>=0) {
+            c->detail=cards::animal(strtoull(id.c_str(),nullptr,16));
+            c->title=c->detail.title;
+            c->tags=c->detail.tags;
+        }
+        return true;
+    };
+    ui::cardFor("ped",animal);
+    auto gun = [](bool variant) {
+        return [variant](const std::string& id, ui::Card* c) {
+            if (!ui::settings.pictures || id.size()!=8 || id.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos) return false;
+            auto h=uint32_t(strtoul(id.c_str(),nullptr,16));
+            uint32_t base=variant ? weapons::variantPictureBase(h) : 0;
+            if (variant && !base) return false;
+            auto key=variant ? picture_keys::lookup(picture_keys::variantArt,h) : picture_keys::lookup(picture_keys::weaponArt,h);
+            c->detail=cards::weapon(h,base,weapons::pictureCategory(variant?base:h));
+            if (c->detail.kind==cards::Data::None)
+                return !variant && fillFrom(picture_keys::weapons,id,8,c,true);
+            c->title=c->detail.title;
+            c->tags=c->detail.tags;
+            if (key) fillTexture(key,c,false);
+            else if (!variant) fillTexture(picture_keys::lookup(picture_keys::weapons,h),c,true);
+            if (c->loading) return false;
+            return c->tex>=0 || !c->detail.description.empty() || !c->detail.line.empty() || !c->detail.specs.empty();
+        };
+    };
+    ui::cardFor("weapon",gun(false));
+    ui::cardFor("weapon_variant",gun(true));
+    auto item=[](const std::string& id, ui::Card* c) {
+        if (!ui::settings.pictures || id.size()!=8 || id.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos) return false;
+        const auto h=uint32_t(strtoul(id.c_str(),nullptr,16));
+        if (cards::pack(h)) {
+            auto key=picture_keys::lookup(picture_keys::collectibleArt,h);
+            if (!key || !fillTexture(key,c,false) || c->tex<0) return false;
+            c->detail=cards::collectible(h);
+            c->aspect=5.f/7.f;
+            c->title=c->detail.title;
+            return true;
+        }
+        auto key=picture_keys::lookup(picture_keys::collectibleArt,h);
+        if (!key) key=picture_keys::lookup(picture_keys::toolArt,h);
+        if (!key) key=picture_keys::lookup(picture_keys::items,h);
+        if (!key) {
+            if (!fillFrom(picture_keys::wildlife,id,8,c,false)) return false;
+            c->tags.push_back(i18n::tr("Species"));
+            return true;
+        }
+        if (!fillTexture(key,c,true) || c->tex<0) return false;
+        c->detail=items::itemDetails(h);
+        c->title=c->detail.title;
+        c->tags=c->detail.tags;
+        return true;
+    };
+    ui::cardFor("item",item);
+    ui::cardFor("card_subject",[item](const std::string& id,ui::Card* c) {
+        if (!item(id,c)) return false;
+        c->detail.edition.clear();
         return true;
     });
-    ui::cardFor("item", [](const std::string& id, ui::Card* c) {
-        if (fillFrom(picture_keys::items, id, 8, c, true)) return true;
-        if (!fillFrom(picture_keys::wildlife, id, 8, c, false)) return false;
-        c->tags.push_back(i18n::tr("Species"));
-        return true;
-    });
-    ui::cardFor("spooner", [](const std::string& id, ui::Card* c) {
+    ui::cardFor("spooner", [animal](const std::string& id, ui::Card* c) {
         if (fillFrom(picture_keys::props, id, 16, c, true)) return true;
-        if (fillFrom(picture_keys::animals, id, 16, c, false)) return true;
+        if (animal(id,c)) return true;
         return fill(id, c);  // a vehicle in the Spooner's list
     });
 }
