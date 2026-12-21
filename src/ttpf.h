@@ -3,10 +3,10 @@
 //
 // open() reads the store's header, chunk table and ETPF texture index once (~335 KB for ttdb_ui.ttpf) and keeps the
 // file open for reading (shared). decode() reads only the chunk(s) of one texture (~100 KB, one read), unpacks them
-// (stored, zlib, or BCPack BC7), detiles the Gfx10 layout and decodes level 0 (BC7 or BC1) to pixels. Nothing is
+// (stored, zlib, or BCPack BC7/BC1), detiles the Gfx10 layout and decodes level 0 (BC7 or BC1) to pixels. Nothing is
 // written to disk. A corrupt or unexpected store fails with a reason, it never reads out of bounds.
 //
-// The BCPack BC7 entropy decoder, the Gfx10 tiling and the BC7/BC1 block decoding are a C++ port of bcpack-rs by
+// The BCPack BC7/BC1 entropy decoder, the Gfx10 tiling and the BC7/BC1 block decoding are a C++ port of bcpack-rs by
 // Ahmet Dedeler (https://github.com/Ahmet-Dedeler/bcpack-rs, MIT OR Apache-2.0); the rANS model tables come from
 // Microsoft's silicon-rans (MIT). Notices in ttpf.cpp.
 #pragma once
